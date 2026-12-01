@@ -48,6 +48,7 @@ import {
   sendTelegramAlert,
 } from './notifiers';
 import { AtomicJsonStore } from './persistence';
+import { resolveInternalProbes, runInternalProbe, type InternalProbeTarget } from './internalProber';
 
 export const MAX_INCIDENTS_RETENTION = 500;
 export const MAX_DISPATCHES_RETENTION = 1000;
@@ -55,6 +56,7 @@ export const MAX_LOGS_RETENTION = 500;
 export const DEFAULT_COOLDOWN_MINUTES = 10;
 export const DEFAULT_MONITOR_SYNC_INTERVAL_MS = 30_000;
 export const MIN_MONITOR_SYNC_INTERVAL_MS = 10_000;
+const MAX_INTERNAL_PROBE_SAMPLES = 120;
 export const STAGING_ENDPOINT_INCIDENT_ID = 'staging-endpoint';
 
 export function parseMonitorSyncIntervalMs(raw?: string | number): number {
@@ -92,6 +94,8 @@ export interface HealthStoreConfig {
   dockerHost?: string;
   dockerSocketPath?: string;
   dockerComposeProject?: string;
+  internalProbeNetwork?: string;
+  internalProbeRunner?: typeof runInternalProbe;
   syncIntervalMs?: number;
   probeRunner?: (options: {
     targetUrl: string;
@@ -679,6 +683,7 @@ export class HealthMonitorStore {
       const listed = await dockerClient.listContainers(this.composeProject);
       const nowIso = new Date().toISOString();
       const updatedContainers: ContainerService[] = [];
+      const probeJobs: Array<{ container: ContainerService; targets: InternalProbeTarget[] }> = [];
 
       for (const item of listed) {
         if (this.composeProject && !matchesComposeProject(item.Labels, this.composeProject)) {
@@ -766,18 +771,24 @@ export class HealthMonitorStore {
           cpuPercent: stats.cpuPercent,
           memoryMb: stats.memoryMb,
           memoryLimitMb: stats.memoryLimitMb,
-          latencyMs: status === 'stopped' ? 0 : existing?.latencyMs ?? this.state.probe.latencyMs,
-          latencyHistory: existing?.latencyHistory ?? [this.state.probe.latencyMs || 0],
+          latencyMs: 0,
+          latencyHistory: [],
           lastCheckedAt: nowIso,
           interruptionCategory,
           interruptionSummary,
           recommendedAction,
         };
 
+        const targets = resolveInternalProbes(inspect, this.composeProject, this.config.internalProbeNetwork);
+        if (targets.length > 0) {
+          containerObj.internalProbes = existing?.internalProbes;
+          probeJobs.push({ container: containerObj, targets });
+        }
         updatedContainers.push(containerObj);
         await this.evaluateStateTransition(containerObj, item.Id);
       }
 
+      await Promise.all(probeJobs.map(({ container, targets }) => this.measureContainer(container, targets)));
       this.state.containers = updatedContainers;
       this.dockerConnected = true;
       this.dockerError = undefined;
@@ -798,6 +809,87 @@ export class HealthMonitorStore {
       this.state.containers = [];
       return false;
     }
+  }
+
+  private async measureContainer(container: ContainerService, targets: InternalProbeTarget[]): Promise<void> {
+    const runProbe = this.config.internalProbeRunner ?? runInternalProbe;
+    const previous = new Map(container.internalProbes?.map((probe) => [probe.key, probe.samples]));
+    container.internalProbes = await Promise.all(targets.map(async (target) => {
+      const sample = await runProbe(target);
+      return {
+        key: target.key,
+        label: target.label,
+        endpoint: `http://${container.name}:${target.port}${target.path}`,
+        samples: [...(previous.get(target.key) ?? []), sample].slice(-MAX_INTERNAL_PROBE_SAMPLES),
+      };
+    }));
+    const primarySamples = container.internalProbes[0].samples;
+    const latest = primarySamples.at(-1);
+    container.latencyMs = latest?.status === 'healthy' ? latest.latencyMs ?? 0 : 0;
+    container.latencyHistory = primarySamples.flatMap((sample) =>
+      sample.status === 'healthy' ? sample.latencyMs ?? [] : []
+    );
+
+    for (const probe of container.internalProbes) {
+      await this.evaluateInternalProbeAlert(container, probe);
+    }
+  }
+
+  private async evaluateInternalProbeAlert(
+    container: ContainerService,
+    probe: NonNullable<ContainerService['internalProbes']>[number]
+  ): Promise<void> {
+    const recent = probe.samples.slice(-2);
+    const latest = recent.at(-1);
+    if (!latest) return;
+    const config = this.state.alertConfig;
+    const threshold = config.highLatencyThresholdMs;
+    const isSlow = (sample: typeof latest) =>
+      sample.status === 'healthy' && sample.latencyMs !== null && sample.latencyMs >= threshold;
+
+    const id = `${container.id}:probe:${probe.key}`;
+    const alertTarget = {
+      ...container,
+      id,
+      name: `${container.name} (${probe.label})`,
+      healthEndpoint: probe.endpoint,
+      latencyMs: latest.latencyMs ?? 0,
+    };
+    const active = this.state.incidents.some((incident) => incident.containerId === id && incident.status === 'active');
+    if (active) {
+      if (latest.status === 'healthy' && !isSlow(latest)) {
+        await this.resolveActiveIncidentsAndNotifyOnce(alertTarget, latest.checkedAt);
+      }
+      return;
+    }
+
+    const consecutiveFailures = recent.length === 2 && recent.every((sample) => sample.status !== 'healthy');
+    const sustainedLatency = recent.length === 2 && recent.every(isSlow);
+    if (!consecutiveFailures && !sustainedLatency) return;
+
+    const incident: IncidentRecord = {
+      id: makeId('inc'),
+      containerId: id,
+      containerName: alertTarget.name,
+      startedAt: latest.checkedAt,
+      status: 'active',
+      severity: 'warning',
+      exitCode: 0,
+      category: consecutiveFailures ? 'Falha na sonda interna' : 'Latência interna elevada',
+      rootCause: consecutiveFailures
+        ? latest.detail
+        : `Duas amostras seguidas com latência de pelo menos ${threshold} ms.`,
+      recommendedAction: 'Compare a sonda interna com a resposta direta do serviço e o healthcheck Docker.',
+      logExcerpt: [`${probe.endpoint} · ${latest.detail} · ${latest.latencyMs ?? 'sem resposta'} ms`],
+      notifiedChannels: [],
+      recoveryNotified: false,
+    };
+    const notify = consecutiveFailures ? config.notifyOnUnhealthy : config.notifyOnHighLatency;
+    if (notify && shouldDispatchAlert(this.state.lastAlertByContainer[id], config.cooldownMinutes)) {
+      incident.notifiedChannels = await this.dispatchIncidentAlerts(incident, alertTarget, incident.logExcerpt);
+      this.state.lastAlertByContainer[id] = latest.checkedAt;
+    }
+    this.state.incidents.unshift(incident);
   }
 
   private async evaluateStateTransition(
@@ -1900,6 +1992,7 @@ export function createHealthStoreFromEnv(): HealthMonitorStore {
     dockerHost,
     dockerSocketPath,
     dockerComposeProject,
+    internalProbeNetwork: process.env.DOCKER_INTERNAL_PROBE_NETWORK?.trim() || undefined,
     syncIntervalMs,
   });
 }

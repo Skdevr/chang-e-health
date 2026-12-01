@@ -406,7 +406,8 @@ export function OverviewView({
                   </span>
                 </div>
                 <p className="mt-1.5 text-xs text-[#AAB2C0]">
-                  {ratio}% alocado · latência média interna {summary.averageLatencyMs}ms
+                  {ratio}% alocado
+                  {summary.averageLatencyMs > 0 && ` · média das sondas internas ${summary.averageLatencyMs} ms`}
                 </p>
               </>
             );

@@ -14,6 +14,7 @@ import type {
   ContainerService,
   ContainerStatus,
   FailureScenario,
+  InternalProbe,
 } from '../types/health';
 import { LatencySparkline } from './OrbitalTelemetry';
 import { StatusInline } from './OverviewView';
@@ -42,6 +43,41 @@ interface ContainersViewProps {
   }) => Promise<void>;
   onRemoveContainer: (id: string) => Promise<void>;
   onViewFullLogs: (containerId: string) => void;
+}
+
+function InternalProbeDetails({ probe }: { probe: InternalProbe }) {
+  const latest = probe.samples.at(-1);
+  if (!latest) return null;
+
+  const history = probe.samples.flatMap((sample) =>
+    sample.status === 'healthy' ? sample.latencyMs ?? [] : []
+  );
+  const ordered = [...history].sort((a, b) => a - b);
+  const medianIndex = Math.floor(ordered.length / 2);
+  const median = ordered.length % 2
+    ? ordered[medianIndex]
+    : Math.round((ordered[medianIndex - 1] + ordered[medianIndex]) / 2);
+
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="text-[#AAB2C0]">{probe.label}</span>
+        <span className="font-mono tabular-nums text-[#F5F5F7]">
+          {latest.latencyMs !== null ? `${latest.latencyMs} ms` : 'Sem resposta'}
+        </span>
+      </div>
+      <div className="break-all font-mono text-[11px] text-[#747E91]">{probe.endpoint}</div>
+      <p className="text-xs text-[#AAB2C0]">
+        {latest.detail} · {new Date(latest.checkedAt).toLocaleTimeString('pt-BR')}
+      </p>
+      {ordered.length > 0 && (
+        <p className="font-mono text-[11px] text-[#747E91]">
+          Mediana {median} ms · p95 {ordered[Math.ceil(ordered.length * 0.95) - 1]} ms · {history.length} de {probe.samples.length} checagens saudáveis
+        </p>
+      )}
+      {history.length >= 2 && <LatencySparkline values={history} height={44} width={260} />}
+    </div>
+  );
 }
 
 const SCENARIO_OPTIONS: Array<{ value: FailureScenario; label: string }> = [
@@ -274,7 +310,9 @@ export function ContainersView({
                   <div className="mt-1 flex items-center justify-between gap-2 text-xs text-[#747E91]">
                     <span className="truncate">{container.role}</span>
                     <span className="font-mono tabular-nums shrink-0">
-                      {container.latencyMs > 0 ? `${container.latencyMs} ms` : `Exit ${container.exitCode}`}
+                      {container.latencyMs > 0
+                        ? `${container.latencyMs} ms`
+                        : container.internalProbes?.length ? 'Sonda com falha' : 'Sem medição'}
                     </span>
                   </div>
                 </button>
@@ -379,18 +417,21 @@ export function ContainersView({
             {/* Latency Chart & Docker Spec */}
             <div className="grid grid-cols-1 gap-6 border-b border-[#20232B] px-6 py-5 sm:grid-cols-2">
               <div className="space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-[#747E91]">Histórico de latência</span>
-                  <span className="font-mono text-[#F5F5F7] tabular-nums">
-                    {activeContainer.latencyMs} ms atual
-                  </span>
-                </div>
-                <LatencySparkline
-                  values={activeContainer.latencyHistory}
-                  height={56}
-                  width={260}
-                  accent={activeContainer.status === 'stopped' ? 'error' : 'purple'}
-                />
+                <p className="text-xs text-[#747E91]">Latência do serviço</p>
+                {activeContainer.internalProbes?.length ? (
+                  <div className="space-y-4">
+                    {activeContainer.internalProbes.map((probe) => (
+                      <InternalProbeDetails key={probe.key} probe={probe} />
+                    ))}
+                  </div>
+                ) : demoMode ? (
+                  <>
+                    <p className="text-xs text-[#AAB2C0]">{activeContainer.latencyMs} ms · simulação</p>
+                    <LatencySparkline values={activeContainer.latencyHistory} height={56} width={260} />
+                  </>
+                ) : (
+                  <p className="text-xs text-[#AAB2C0]">Sem medição. Consulte o estado Docker deste serviço.</p>
+                )}
               </div>
 
               <div className="space-y-2 text-xs">

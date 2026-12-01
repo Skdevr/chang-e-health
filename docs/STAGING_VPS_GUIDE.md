@@ -145,3 +145,30 @@ docker compose up -d --build --no-deps health
 ```
 
 Confirme com `docker ps` que apenas o container `change-health` foi recriado enquanto os containers do projeto `chang-staging` mantiveram o mesmo uptime.
+
+## Sondas internas do staging
+
+Inclua `docker-compose.internal-probes.yml` no conjunto de arquivos Compose do monitor. A rede externa padrão é `chang_staging_network`. Se a instalação do staging usar outro nome, ajuste `DOCKER_INTERNAL_PROBE_NETWORK` no `.env` do monitor. Confirme o nome com `docker inspect chang_backend_staging --format '{{range $name, $net := .NetworkSettings.Networks}}{{println $name}}{{end}}'`.
+
+Exemplo para o monitor com os overrides já existentes de túnel e socket rootless:
+
+```bash
+docker compose -p chang-e-health \
+  -f docker-compose.yml \
+  -f docker-compose.tunnel.yml \
+  -f docker-compose.docker-proxy.yml \
+  -f docker-compose.rootless.yml \
+  -f docker-compose.internal-probes.yml \
+  up -d --build --wait health
+```
+
+O monitor usa os registros Docker do projeto selecionado em `DOCKER_COMPOSE_PROJECT`. Os serviços Compose `frontend`, `backend` e `caddy` são consultados pelos endereços IPv4 privados anunciados na rede selecionada. A sonda pública continua usando `PROBE_URL`.
+
+| Serviço | Sonda interna |
+| --- | --- |
+| Frontend | `80/healthz` |
+| Backend | `8000/health` e `8000/api/health` |
+| Caddy | `80/api/health`, incluindo o caminho até o FastAPI e o PostgreSQL |
+| PostgreSQL | Estado do healthcheck no Docker. O cartão aparece como **Sem medição** para latência própria |
+
+A coleta segue o intervalo do monitor. As sondas HTTP internas rodam em paralelo, com até três segundos por chamada. O cartão mostra a última checagem e a mediana e o p95 das respostas saudáveis na janela de até 120 amostras do container em execução. Duas falhas seguidas ou duas checagens saudáveis acima do limiar geram incidente. O envio respeita os canais habilitados e o cooldown do monitor.

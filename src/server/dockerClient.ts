@@ -46,7 +46,7 @@ export interface DockerInspectContainer {
     };
   };
   NetworkSettings?: {
-    Networks?: Record<string, unknown>;
+    Networks?: Record<string, { IPAddress?: string }>;
   };
 }
 

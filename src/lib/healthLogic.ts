@@ -286,7 +286,7 @@ export function computeStackSummary(
   const responsiveContainers = containers.filter((c) => c.latencyMs > 0);
   const averageLatencyMs =
     responsiveContainers.length === 0
-      ? probe.latencyMs
+      ? 0
       : Math.round(
           responsiveContainers.reduce((acc, c) => acc + c.latencyMs, 0) /
             responsiveContainers.length

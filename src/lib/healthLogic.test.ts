@@ -149,6 +149,8 @@ test('computeStackSummary reports outage when any container is stopped', () => {
   assert.equal(summary.stoppedCount, 1);
   assert.equal(summary.overallStatus, 'outage');
   assert.equal(summary.healthPercentage, 50);
+  assert.equal(summary.averageLatencyMs, 30);
+  assert.equal(computeStackSummary([], probe, []).averageLatencyMs, 0);
   assert.equal(formatUptime(90060), '1d 1h');
 });
 

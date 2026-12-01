@@ -34,6 +34,21 @@ export interface ContainerLogEntry {
   message: string;
 }
 
+export interface InternalProbeSample {
+  checkedAt: string;
+  httpStatus: number | null;
+  latencyMs: number | null;
+  status: ProbeAppStatus;
+  detail: string;
+}
+
+export interface InternalProbe {
+  key: string;
+  label: string;
+  endpoint: string;
+  samples: InternalProbeSample[];
+}
+
 export interface ContainerService {
   id: string;
   name: string;
@@ -54,6 +69,7 @@ export interface ContainerService {
   memoryLimitMb: number;
   latencyMs: number;
   latencyHistory: number[];
+  internalProbes?: InternalProbe[];
   lastCheckedAt: string;
   interruptionSummary?: string;
   interruptionCategory?: string;

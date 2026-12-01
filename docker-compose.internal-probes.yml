@@ -1,0 +1,13 @@
+# Use com o Compose do monitor, com o proxy Docker e com o túnel, quando aplicável.
+services:
+  health:
+    environment:
+      DOCKER_INTERNAL_PROBE_NETWORK: ${DOCKER_INTERNAL_PROBE_NETWORK:-chang_staging_network}
+    networks:
+      - default
+      - internal_probes
+
+networks:
+  internal_probes:
+    external: true
+    name: ${DOCKER_INTERNAL_PROBE_NETWORK:-chang_staging_network}

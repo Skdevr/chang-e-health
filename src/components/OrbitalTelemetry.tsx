@@ -1,3 +1,4 @@
+import { useId } from 'react';
 interface OrbitalHealthRingProps {
   healthyCount: number;
   totalCount: number;
@@ -138,7 +139,7 @@ export function LatencySparkline({
     .join(' ');
 
   const areaPoints = `0,${height} ${points} ${width},${height}`;
-  const gradId = accent === 'error' ? 'sparkErrGrad' : 'sparkPurpleGrad';
+  const gradId = useId();
 
   return (
     <svg
