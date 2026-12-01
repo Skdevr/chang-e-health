@@ -23,23 +23,16 @@ interface AlertsViewProps {
   onSendTest: (channel: AlertChannel) => Promise<void>;
 }
 
-const DOCKER_COMPOSE_SNIPPET = `services:
-  docker-proxy:
-    image: tecnativa/docker-socket-proxy:0.3
-    restart: unless-stopped
-    environment:
-      CONTAINERS: "1"
-      EVENTS: "1"
-      POST: "0"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-    networks:
-      - proxy_internal
-
+const DOCKER_COMPOSE_SNIPPET = `# Modo inicial (1 único container — sem docker.sock e sem rede externa fixa)
+services:
   health:
     build: .
+    container_name: change-health
     restart: unless-stopped
     mem_limit: 256m
+    read_only: true
+    tmpfs:
+      - /tmp
     ports:
       - "127.0.0.1:3000:3000"
     env_file:
@@ -47,26 +40,16 @@ const DOCKER_COMPOSE_SNIPPET = `services:
     environment:
       NODE_ENV: production
       HOST: 0.0.0.0
-      DEMO_MODE: "false"
-      ALLOW_ACTIONS: "false"
-      DOCKER_HOST: tcp://docker-proxy:2375
+      PORT: "3000"
       DATA_DIR: /data
     volumes:
       - change_health_data:/data
-    depends_on:
-      - docker-proxy
-    networks:
-      - proxy_internal
-      - change_app_net
 
 volumes:
   change_health_data:
 
-networks:
-  proxy_internal:
-    internal: true
-  change_app_net:
-    external: true`;
+# Opcional (adiciona 2º container tecnativa/docker-socket-proxy somente leitura):
+# docker compose -f docker-compose.yml -f docker-compose.docker-proxy.yml up -d`;
 
 function deliveryStatusLabel(status: AlertDispatchRecord['deliveryStatus']) {
   if (status === 'sent_live') {

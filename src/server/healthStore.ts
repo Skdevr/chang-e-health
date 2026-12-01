@@ -8,6 +8,7 @@ import {
   updateLatestTelemetryPoint,
   validateEmailList,
 } from '../lib/healthLogic';
+import { PollScheduler } from '../lib/poller';
 import {
   redactSecrets,
   validateCooldownMinutes,
@@ -24,15 +25,22 @@ import type {
   IncidentRecord,
   LiveEndpointProbe,
   MonitorSnapshot,
+  ProbeAppStatus,
   TelemetryPoint24h,
 } from '../types/health';
 import {
+  COMPOSE_PROJECT_LABEL,
   DockerClient,
+  matchesComposeProject,
   type DockerEventPayload,
   type DockerInspectContainer,
   type DockerListContainer,
 } from './dockerClient';
-import { runSafeHttpProbe, TLS_EXPIRY_ALERT_DAYS } from './httpProber';
+import {
+  runSafeHttpProbe,
+  TLS_EXPIRY_ALERT_DAYS,
+  type SafeProbeResult,
+} from './httpProber';
 import {
   isSmtpConfigured,
   isTelegramConfigured,
@@ -45,6 +53,20 @@ export const MAX_INCIDENTS_RETENTION = 500;
 export const MAX_DISPATCHES_RETENTION = 1000;
 export const MAX_LOGS_RETENTION = 500;
 export const DEFAULT_COOLDOWN_MINUTES = 10;
+export const DEFAULT_MONITOR_SYNC_INTERVAL_MS = 30_000;
+export const MIN_MONITOR_SYNC_INTERVAL_MS = 10_000;
+export const STAGING_ENDPOINT_INCIDENT_ID = 'staging-endpoint';
+
+export function parseMonitorSyncIntervalMs(raw?: string | number): number {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return DEFAULT_MONITOR_SYNC_INTERVAL_MS;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_MONITOR_SYNC_INTERVAL_MS;
+  }
+  return Math.max(MIN_MONITOR_SYNC_INTERVAL_MS, Math.floor(parsed));
+}
 
 interface PersistedState {
   containers: ContainerService[];
@@ -56,6 +78,7 @@ interface PersistedState {
   telemetry24h: TelemetryPoint24h[];
   lastAlertByContainer: Record<string, string>;
   lastTlsAlertAt?: string;
+  lastProbeAppStatus?: ProbeAppStatus;
 }
 
 export interface HealthStoreConfig {
@@ -65,8 +88,19 @@ export interface HealthStoreConfig {
   dataDir: string;
   probeUrl: string;
   probeAllowedHosts: string[];
+  dockerEnabled?: boolean;
   dockerHost?: string;
-  dockerSocketPath: string;
+  dockerSocketPath?: string;
+  dockerComposeProject?: string;
+  syncIntervalMs?: number;
+  probeRunner?: (options: {
+    targetUrl: string;
+    allowedHosts: string[];
+  }) => Promise<SafeProbeResult>;
+  notifiers?: {
+    sendEmail?: typeof sendEmailAlert;
+    sendTelegram?: typeof sendTelegramAlert;
+  };
 }
 
 function makeId(prefix: string): string {
@@ -102,6 +136,11 @@ function createInitialProductionState(probeUrl: string): PersistedState {
       targetUrl: probeUrl,
       reachable: false,
       httpStatus: null,
+      appStatus: 'unavailable',
+      databaseStatus: 'unknown',
+      diagnosisCode: 'network_error',
+      diagnosisLabel: 'Aguardando primeira verificação',
+      appTimestamp: null,
       latencyMs: 0,
       tlsValid: false,
       tlsExpiresAt: null,
@@ -351,6 +390,11 @@ function createInitialDemoState(probeUrl: string): PersistedState {
     targetUrl: probeUrl,
     reachable: true,
     httpStatus: 200,
+    appStatus: 'healthy',
+    databaseStatus: 'connected',
+    diagnosisCode: 'healthy',
+    diagnosisLabel: 'Saudável · PostgreSQL conectado',
+    appTimestamp: iso(0),
     latencyMs: 42,
     tlsValid: true,
     tlsExpiresAt: null,
@@ -359,12 +403,12 @@ function createInitialDemoState(probeUrl: string): PersistedState {
     serverHeader: 'edge-proxy',
     checkedAt: iso(0),
     history: [
-      { checkedAt: iso(15), latencyMs: 49, reachable: true, httpStatus: 200 },
-      { checkedAt: iso(12), latencyMs: 44, reachable: true, httpStatus: 200 },
-      { checkedAt: iso(9), latencyMs: 41, reachable: true, httpStatus: 200 },
-      { checkedAt: iso(6), latencyMs: 45, reachable: true, httpStatus: 200 },
-      { checkedAt: iso(3), latencyMs: 39, reachable: true, httpStatus: 200 },
-      { checkedAt: iso(0), latencyMs: 42, reachable: true, httpStatus: 200 },
+      { checkedAt: iso(15), latencyMs: 49, reachable: true, httpStatus: 200, appStatus: 'healthy' },
+      { checkedAt: iso(12), latencyMs: 44, reachable: true, httpStatus: 200, appStatus: 'healthy' },
+      { checkedAt: iso(9), latencyMs: 41, reachable: true, httpStatus: 200, appStatus: 'healthy' },
+      { checkedAt: iso(6), latencyMs: 45, reachable: true, httpStatus: 200, appStatus: 'healthy' },
+      { checkedAt: iso(3), latencyMs: 39, reachable: true, httpStatus: 200, appStatus: 'healthy' },
+      { checkedAt: iso(0), latencyMs: 42, reachable: true, httpStatus: 200, appStatus: 'healthy' },
     ],
   };
 
@@ -414,19 +458,50 @@ function parseUptimeSeconds(startedAt?: string, running?: boolean): number {
 export class HealthMonitorStore {
   private readonly config: HealthStoreConfig;
   private readonly persistence: AtomicJsonStore<PersistedState>;
-  private readonly dockerClient: DockerClient;
+  private readonly dockerClient: DockerClient | null;
+  private readonly dockerEnabled: boolean;
+  private readonly composeProject: string | null;
+  private readonly syncIntervalMs: number;
+  private readonly probeRunner: (options: {
+    targetUrl: string;
+    allowedHosts: string[];
+  }) => Promise<SafeProbeResult>;
+  private readonly emailSender: typeof sendEmailAlert;
+  private readonly telegramSender: typeof sendTelegramAlert;
+
   private state: PersistedState;
   private dockerConnected = false;
   private dockerError: string | undefined;
   private lastUpdatedAt: string = new Date().toISOString();
   private previousStatusByContainer = new Map<string, ContainerStatus>();
   private eventStreamHandle: { stop: () => void } | null = null;
+  private backgroundPoller: PollScheduler | null = null;
+  private activeProbePromise: Promise<MonitorSnapshot> | null = null;
 
   constructor(config: HealthStoreConfig) {
     this.config = config;
     const filename = config.demoMode ? 'state-demo.json' : 'state.json';
     this.persistence = new AtomicJsonStore<PersistedState>(config.dataDir, filename);
-    this.dockerClient = new DockerClient(config.dockerHost, config.dockerSocketPath);
+
+    const hasDockerTarget = Boolean(config.dockerHost?.trim() || config.dockerSocketPath?.trim());
+    this.dockerEnabled =
+      config.dockerEnabled !== undefined ? Boolean(config.dockerEnabled) : hasDockerTarget;
+    this.composeProject = config.dockerComposeProject?.trim() || null;
+    this.syncIntervalMs = config.syncIntervalMs ?? DEFAULT_MONITOR_SYNC_INTERVAL_MS;
+    this.probeRunner =
+      config.probeRunner ??
+      ((opts) =>
+        runSafeHttpProbe({
+          targetUrl: opts.targetUrl,
+          allowedHosts: opts.allowedHosts,
+        }));
+    this.emailSender = config.notifiers?.sendEmail ?? sendEmailAlert;
+    this.telegramSender = config.notifiers?.sendTelegram ?? sendTelegramAlert;
+
+    this.dockerClient =
+      !config.demoMode && this.dockerEnabled
+        ? new DockerClient(config.dockerHost, config.dockerSocketPath || '/var/run/docker.sock')
+        : null;
 
     const loaded = this.persistence.loadSync(
       () =>
@@ -469,22 +544,53 @@ export class HealthMonitorStore {
     }
   }
 
+  public isDockerEnabled(): boolean {
+    return this.dockerEnabled;
+  }
+
   public startBackgroundMonitors(): void {
-    if (!this.config.demoMode) {
+    if (!this.config.demoMode && this.dockerEnabled && this.dockerClient) {
       this.eventStreamHandle = this.dockerClient.subscribeEvents(
         (event) => this.handleDockerEvent(event),
         (connected, errMsg) => {
           this.dockerConnected = connected;
           this.dockerError = connected ? undefined : errMsg;
-        }
+        },
+        this.composeProject
       );
+    }
+
+    if (!this.backgroundPoller) {
+      this.backgroundPoller = new PollScheduler({
+        intervalMs: this.syncIntervalMs,
+        isDocumentHidden: () => false,
+        onTick: async () => {
+          await this.runLiveProbe();
+        },
+      });
+      this.backgroundPoller.start();
+      // Execute an immediate initial check on startup (shared via single-flight runLiveProbe)
+      void this.backgroundPoller.triggerNow().catch(() => {
+        // Non-fatal if initial outbound check fails
+      });
     }
   }
 
   public async shutdown(): Promise<void> {
+    if (this.backgroundPoller) {
+      this.backgroundPoller.stop();
+      this.backgroundPoller = null;
+    }
     if (this.eventStreamHandle) {
       this.eventStreamHandle.stop();
       this.eventStreamHandle = null;
+    }
+    if (this.activeProbePromise) {
+      try {
+        await this.activeProbePromise;
+      } catch {
+        // Ignore probe errors during shutdown
+      }
     }
     await this.persistence.flush();
   }
@@ -503,7 +609,7 @@ export class HealthMonitorStore {
   }
 
   public isDockerUnavailable(): boolean {
-    return !this.config.demoMode && !this.dockerConnected;
+    return !this.config.demoMode && this.dockerEnabled && !this.dockerConnected;
   }
 
   public getSnapshot(): MonitorSnapshot {
@@ -513,6 +619,14 @@ export class HealthMonitorStore {
       this.state.probe,
       this.state.alertDispatches
     );
+
+    const dockerMode: MonitorSnapshot['capabilities']['dockerMode'] = this.config.demoMode
+      ? 'demo'
+      : !this.dockerEnabled
+      ? 'disabled'
+      : this.dockerConnected
+      ? 'docker_live'
+      : 'unavailable';
 
     return {
       summary,
@@ -526,16 +640,16 @@ export class HealthMonitorStore {
         demoMode: this.config.demoMode,
         actionsEnabled: Boolean(this.config.allowActions && this.config.authConfigured),
         authRequired: this.config.authConfigured,
+        dockerEnabled: this.dockerEnabled,
         dockerSocketConnected: this.dockerConnected,
         dockerUnavailable,
         dockerError: dockerUnavailable
-          ? this.dockerError || `Docker inacessível em ${this.dockerClient.getConnectionSummary()}.`
+          ? this.dockerError ||
+            `Docker inacessível em ${this.dockerClient?.getConnectionSummary() || 'DOCKER_HOST'}.`
           : undefined,
-        dockerMode: this.config.demoMode
-          ? 'demo'
-          : this.dockerConnected
-          ? 'docker_live'
-          : 'unavailable',
+        dockerComposeProject: this.composeProject,
+        dockerMode,
+        syncIntervalMs: this.syncIntervalMs,
         smtpConfigured: isSmtpConfigured(),
         telegramConfigured: isTelegramConfigured(),
         targetAppUrl: this.config.probeUrl,
@@ -547,14 +661,20 @@ export class HealthMonitorStore {
   }
 
   public async refreshRealDockerContainers(): Promise<boolean> {
-    if (this.config.demoMode) return true;
+    if (this.config.demoMode || !this.dockerEnabled || !this.dockerClient) {
+      return true;
+    }
 
     try {
-      const listed = await this.dockerClient.listContainers();
+      const listed = await this.dockerClient.listContainers(this.composeProject);
       const nowIso = new Date().toISOString();
       const updatedContainers: ContainerService[] = [];
 
       for (const item of listed) {
+        if (this.composeProject && !matchesComposeProject(item.Labels, this.composeProject)) {
+          continue;
+        }
+
         const shortId = item.Id.slice(0, 12);
         const cleanName = (item.Names?.[0] || shortId).replace(/^\//, '');
         let inspect: DockerInspectContainer | null = null;
@@ -562,6 +682,15 @@ export class HealthMonitorStore {
           inspect = await this.dockerClient.inspectContainer(item.Id);
         } catch {
           inspect = null;
+        }
+
+        // Validate project scope from inspected labels BEFORE querying metrics or logs
+        if (
+          this.composeProject &&
+          inspect &&
+          !matchesComposeProject(inspect.Config?.Labels, this.composeProject)
+        ) {
+          continue;
         }
 
         const status = mapDockerStateToStatus(inspect, item);
@@ -587,6 +716,10 @@ export class HealthMonitorStore {
           inspect?.NetworkSettings?.Networks || item.NetworkSettings?.Networks || {}
         );
         const healthTest = inspect?.Config?.Healthcheck?.Test?.join(' ') || 'Docker HEALTHCHECK';
+        const containerProject =
+          inspect?.Config?.Labels?.[COMPOSE_PROJECT_LABEL] ||
+          item.Labels?.[COMPOSE_PROJECT_LABEL] ||
+          undefined;
 
         let interruptionCategory = existing?.interruptionCategory;
         let interruptionSummary = existing?.interruptionSummary;
@@ -609,10 +742,11 @@ export class HealthMonitorStore {
         const containerObj: ContainerService = {
           id: shortId,
           name: cleanName,
-          role: 'Container Docker',
+          role: containerProject ? `Projeto ${containerProject}` : 'Container Docker',
           image: inspect?.Config?.Image || item.Image,
           ports: formatDockerPorts(item.Ports),
           network: networks[0] || 'bridge',
+          composeProject: containerProject,
           healthCommand: healthTest,
           status,
           exitCode,
@@ -669,9 +803,10 @@ export class HealthMonitorStore {
     const nowIso = new Date().toISOString();
 
     if (container.status === 'stopped' || container.status === 'degraded') {
-      const stderrLines = fullDockerId
-        ? await this.dockerClient.getContainerStderrLogs(fullDockerId, 50)
-        : [];
+      const stderrLines =
+        fullDockerId && this.dockerClient
+          ? await this.dockerClient.getContainerStderrLogs(fullDockerId, 50)
+          : [];
       const diag = classifyInterruption(
         container.oomKilled ? 137 : container.exitCode,
         container.oomKilled ? 'oom' : container.status === 'degraded' ? 'healthcheck' : undefined
@@ -730,7 +865,17 @@ export class HealthMonitorStore {
   }
 
   private async handleDockerEvent(event: DockerEventPayload): Promise<void> {
-    if (this.config.demoMode) return;
+    if (this.config.demoMode || !this.dockerEnabled || !this.dockerClient) return;
+
+    // Filter events strictly by com.docker.compose.project before any inspection/logs
+    if (
+      this.composeProject &&
+      event.Actor?.Attributes &&
+      !matchesComposeProject(event.Actor.Attributes, this.composeProject)
+    ) {
+      return;
+    }
+
     const action = (event.Action || event.status || '').toLowerCase();
     const containerId = event.Actor?.ID || event.id;
     if (!containerId) return;
@@ -741,13 +886,20 @@ export class HealthMonitorStore {
 
     if (!isFailureEvent && !isHealthyEvent) return;
 
-    // Refresh container metadata & capture 50 redacted stderr lines immediately on failure
+    // Inspect container & verify project scope BEFORE capturing stderr logs or creating incidents
     const nowIso = new Date().toISOString();
     let inspect: DockerInspectContainer | null = null;
     try {
       inspect = await this.dockerClient.inspectContainer(containerId);
     } catch {
       inspect = null;
+    }
+
+    if (this.composeProject) {
+      const labels = inspect?.Config?.Labels ?? event.Actor?.Attributes;
+      if (!matchesComposeProject(labels, this.composeProject)) {
+        return;
+      }
     }
 
     const shortId = containerId.slice(0, 12);
@@ -874,10 +1026,144 @@ export class HealthMonitorStore {
     }
   }
 
-  public async runLiveProbe(): Promise<MonitorSnapshot> {
+  public runLiveProbe(): Promise<MonitorSnapshot> {
+    // Share execution between manual probe and periodic background check
+    if (this.activeProbePromise) {
+      return this.activeProbePromise;
+    }
+    this.activeProbePromise = this.executeLiveProbe().finally(() => {
+      this.activeProbePromise = null;
+    });
+    return this.activeProbePromise;
+  }
+
+  private buildProbeEndpointTarget(probeResult: SafeProbeResult, nowIso: string): ContainerService {
+    let hostLabel = this.config.probeUrl;
+    try {
+      hostLabel = new URL(this.config.probeUrl).hostname;
+    } catch {
+      // keep raw url
+    }
+    return {
+      id: STAGING_ENDPOINT_INCIDENT_ID,
+      name: hostLabel,
+      role: 'Endpoint HTTPS Monitorado',
+      image: this.config.probeUrl,
+      ports: '443',
+      network: 'https',
+      healthCommand: `GET ${this.config.probeUrl}`,
+      healthEndpoint: this.config.probeUrl,
+      status:
+        probeResult.appStatus === 'healthy'
+          ? 'healthy'
+          : probeResult.appStatus === 'degraded'
+          ? 'degraded'
+          : 'stopped',
+      exitCode: probeResult.httpStatus ?? 0,
+      restartCount: 0,
+      uptimeSeconds: 0,
+      cpuPercent: 0,
+      memoryMb: 0,
+      memoryLimitMb: 0,
+      latencyMs: probeResult.latencyMs,
+      latencyHistory: [probeResult.latencyMs],
+      lastCheckedAt: nowIso,
+    };
+  }
+
+  private async evaluateProbeHealthTransition(
+    probeResult: SafeProbeResult,
+    nowIso: string
+  ): Promise<void> {
+    const prevAppStatus = this.state.lastProbeAppStatus;
+    const nextAppStatus = probeResult.appStatus;
+    this.state.lastProbeAppStatus = nextAppStatus;
+
+    const targetService = this.buildProbeEndpointTarget(probeResult, nowIso);
+    const hasActiveEndpointIncident = this.state.incidents.some(
+      (inc) => inc.containerId === STAGING_ENDPOINT_INCIDENT_ID && inc.status === 'active'
+    );
+
+    if (nextAppStatus === 'healthy') {
+      if (
+        prevAppStatus === 'degraded' ||
+        prevAppStatus === 'unavailable' ||
+        hasActiveEndpointIncident
+      ) {
+        await this.resolveActiveIncidentsAndNotifyOnce(targetService, nowIso);
+      }
+      return;
+    }
+
+    const transitionedIntoFailure =
+      prevAppStatus === 'healthy' ||
+      (prevAppStatus === 'degraded' && nextAppStatus === 'unavailable') ||
+      (prevAppStatus === undefined && !hasActiveEndpointIncident);
+
+    if (!transitionedIntoFailure) {
+      return;
+    }
+
+    const isUnavailable = nextAppStatus === 'unavailable';
+    const rootCause =
+      probeResult.errorMessage ||
+      `${probeResult.diagnosisLabel} em ${this.config.probeUrl}.`;
+    const recommendedAction =
+      probeResult.diagnosisCode === 'database_disconnected'
+        ? 'Verificar conectividade e saúde do PostgreSQL no ambiente monitorado.'
+        : probeResult.diagnosisCode === 'tls_error'
+        ? 'Validar cadeia e validade do certificado TLS no proxy reverso.'
+        : probeResult.diagnosisCode === 'http_auth_error'
+        ? 'Confirmar que /api/health permanece público no proxy e na aplicação.'
+        : 'Inspecionar disponibilidade do proxy reverso, logs da aplicação e resposta JSON de /api/health.';
+
+    const logExcerpt = [
+      `[${isUnavailable ? 'ERROR' : 'WARN'}] Alvo: ${this.config.probeUrl}`,
+      `HTTP: ${probeResult.httpStatus ?? 'sem resposta'} · Latência: ${probeResult.latencyMs}ms · Banco: ${probeResult.databaseStatus}`,
+      `Diagnóstico: ${redactSecrets(rootCause)}`,
+    ];
+
+    const incident: IncidentRecord = {
+      id: makeId('inc'),
+      containerId: STAGING_ENDPOINT_INCIDENT_ID,
+      containerName: targetService.name,
+      startedAt: nowIso,
+      status: 'active',
+      severity: isUnavailable ? 'critical' : 'warning',
+      exitCode: probeResult.httpStatus ?? 0,
+      category: probeResult.diagnosisLabel,
+      rootCause: redactSecrets(rootCause),
+      recommendedAction,
+      logExcerpt,
+      notifiedChannels: [],
+      recoveryNotified: false,
+    };
+
+    const shouldNotifyByRule = isUnavailable
+      ? this.state.alertConfig.notifyOnStop
+      : this.state.alertConfig.notifyOnUnhealthy;
+
+    const cooldownReady = shouldDispatchAlert(
+      this.state.lastAlertByContainer[STAGING_ENDPOINT_INCIDENT_ID],
+      this.state.alertConfig.cooldownMinutes
+    );
+
+    if (shouldNotifyByRule && cooldownReady) {
+      incident.notifiedChannels = await this.dispatchIncidentAlerts(
+        incident,
+        targetService,
+        logExcerpt
+      );
+      this.state.lastAlertByContainer[STAGING_ENDPOINT_INCIDENT_ID] = nowIso;
+    }
+
+    this.state.incidents.unshift(incident);
+  }
+
+  private async executeLiveProbe(): Promise<MonitorSnapshot> {
     const nowIso = new Date().toISOString();
 
-    const probeResult = await runSafeHttpProbe({
+    const probeResult = await this.probeRunner({
       targetUrl: this.config.probeUrl,
       allowedHosts: this.config.probeAllowedHosts,
     });
@@ -886,6 +1172,11 @@ export class HealthMonitorStore {
       targetUrl: this.config.probeUrl,
       reachable: probeResult.reachable,
       httpStatus: probeResult.httpStatus,
+      appStatus: probeResult.appStatus,
+      databaseStatus: probeResult.databaseStatus,
+      diagnosisCode: probeResult.diagnosisCode,
+      diagnosisLabel: probeResult.diagnosisLabel,
+      appTimestamp: probeResult.appTimestamp,
       latencyMs: probeResult.latencyMs,
       tlsValid: probeResult.tlsValid,
       tlsExpiresAt: probeResult.tlsExpiresAt,
@@ -901,6 +1192,7 @@ export class HealthMonitorStore {
           latencyMs: probeResult.latencyMs,
           reachable: probeResult.reachable,
           httpStatus: probeResult.httpStatus,
+          appStatus: probeResult.appStatus,
         },
       ],
     };
@@ -909,21 +1201,32 @@ export class HealthMonitorStore {
     if (
       probeResult.tlsExpiringSoon &&
       probeResult.tlsDaysRemaining !== null &&
-      shouldDispatchAlert(this.state.lastTlsAlertAt, Math.max(60, this.state.alertConfig.cooldownMinutes))
+      shouldDispatchAlert(
+        this.state.lastTlsAlertAt,
+        Math.max(60, this.state.alertConfig.cooldownMinutes)
+      )
     ) {
       await this.dispatchTlsExpiryAlert(probeResult.tlsDaysRemaining, probeResult.tlsExpiresAt);
       this.state.lastTlsAlertAt = nowIso;
     }
 
     if (!this.config.demoMode) {
-      await this.refreshRealDockerContainers();
+      if (this.dockerEnabled) {
+        await this.refreshRealDockerContainers();
+      }
+      await this.evaluateProbeHealthTransition(probeResult, nowIso);
     } else {
       for (const container of this.state.containers) {
         container.lastCheckedAt = nowIso;
         if (container.id === 'change-edge-gateway' && container.status !== 'stopped') {
           container.latencyMs = probeResult.latencyMs;
           container.latencyHistory = [...container.latencyHistory.slice(-9), probeResult.latencyMs];
-          container.status = probeResult.reachable ? 'healthy' : 'degraded';
+          container.status =
+            probeResult.appStatus === 'healthy'
+              ? 'healthy'
+              : probeResult.appStatus === 'degraded'
+              ? 'degraded'
+              : 'degraded';
         } else if (container.status === 'healthy') {
           const jitter = Math.floor(Math.random() * 5) - 2;
           const nextLatency = Math.max(3, container.latencyMs + jitter);
@@ -934,22 +1237,33 @@ export class HealthMonitorStore {
       }
     }
 
+    const logTarget = this.config.demoMode ? 'change-edge-gateway' : STAGING_ENDPOINT_INCIDENT_ID;
+    const logTargetName = this.config.demoMode
+      ? 'change-edge-gateway'
+      : this.buildProbeEndpointTarget(probeResult, nowIso).name;
+
     this.state.logs.unshift({
       id: makeId('log'),
-      containerId: 'change-edge-gateway',
-      containerName: 'change-edge-gateway',
+      containerId: logTarget,
+      containerName: logTargetName,
       timestamp: nowIso,
-      level: probeResult.reachable ? 'INFO' : 'ERROR',
-      stream: probeResult.reachable ? 'stdout' : 'stderr',
-      message: probeResult.reachable
-        ? `Verificação ativa em ${this.config.probeUrl}: HTTP ${probeResult.httpStatus} em ${probeResult.latencyMs}ms (TLS ${
-            probeResult.tlsDaysRemaining !== null
-              ? `válido · ${probeResult.tlsDaysRemaining}d`
-              : 'verificado'
-          }).`
-        : `Falha na verificação ativa em ${this.config.probeUrl}: ${redactSecrets(
-            probeResult.errorMessage || 'Sem resposta'
-          )} (${probeResult.latencyMs}ms).`,
+      level:
+        probeResult.appStatus === 'healthy'
+          ? 'INFO'
+          : probeResult.appStatus === 'degraded'
+          ? 'WARN'
+          : 'ERROR',
+      stream: probeResult.appStatus === 'healthy' ? 'stdout' : 'stderr',
+      message:
+        probeResult.appStatus === 'healthy'
+          ? `Verificação ativa em ${this.config.probeUrl}: HTTP ${probeResult.httpStatus} · ${probeResult.diagnosisLabel} em ${probeResult.latencyMs}ms (TLS ${
+              probeResult.tlsDaysRemaining !== null
+                ? `válido · ${probeResult.tlsDaysRemaining}d`
+                : 'verificado'
+            }).`
+          : `Verificação ativa em ${this.config.probeUrl}: ${probeResult.diagnosisLabel} — ${redactSecrets(
+              probeResult.errorMessage || 'Sem resposta'
+            )} (${probeResult.latencyMs}ms).`,
     });
 
     const prevProbeCount = this.state.probe.history.length;
@@ -968,7 +1282,7 @@ export class HealthMonitorStore {
           probeResult.latencyMs
         );
       }
-    } else if (this.state.containers.length > 0) {
+    } else {
       this.state.telemetry24h = updateLatestTelemetryPoint(
         this.state.telemetry24h,
         this.state.containers,
@@ -999,7 +1313,7 @@ export class HealthMonitorStore {
     const subject = `${this.state.alertConfig.emailSubjectPrefix} Certificado TLS expira em ${daysRemaining} dia(s)`;
 
     if (this.state.alertConfig.emailEnabled && this.state.alertConfig.emailRecipients.length > 0) {
-      const emailRes = await sendEmailAlert({
+      const emailRes = await this.emailSender({
         recipients: this.state.alertConfig.emailRecipients,
         subject,
         text: msg,
@@ -1020,7 +1334,7 @@ export class HealthMonitorStore {
     }
 
     if (this.state.alertConfig.telegramEnabled) {
-      const tgRes = await sendTelegramAlert({ message: msg });
+      const tgRes = await this.telegramSender({ message: msg });
       this.state.alertDispatches.unshift({
         id: makeId('disp'),
         containerName: 'tls-certificate',
@@ -1204,6 +1518,17 @@ export class HealthMonitorStore {
 
   public async restartContainer(containerId: string): Promise<MonitorSnapshot> {
     if (!this.config.demoMode) {
+      if (!this.dockerEnabled || !this.dockerClient) {
+        throw new Error('Integração Docker desativada nesta instância.');
+      }
+      if (this.composeProject) {
+        const inspect = await this.dockerClient.inspectContainer(containerId);
+        if (!matchesComposeProject(inspect?.Config?.Labels, this.composeProject)) {
+          throw new Error(
+            `Ação negada: o container não pertence ao projeto Docker "${this.composeProject}".`
+          );
+        }
+      }
       await this.dockerClient.restartContainer(containerId);
       await this.refreshRealDockerContainers();
       return this.getSnapshot();
@@ -1334,6 +1659,15 @@ export class HealthMonitorStore {
     if (index === -1) {
       throw new Error('Container não encontrado.');
     }
+    if (
+      !this.config.demoMode &&
+      this.composeProject &&
+      this.state.containers[index].composeProject !== this.composeProject
+    ) {
+      throw new Error(
+        `Ação negada: o container não pertence ao projeto Docker "${this.composeProject}".`
+      );
+    }
     const [removed] = this.state.containers.splice(index, 1);
     this.previousStatusByContainer.delete(removed.id);
     this.state.logs.unshift({
@@ -1414,19 +1748,19 @@ export class HealthMonitorStore {
         throw new Error(emailValidation.error || 'Informe um destinatário de e-mail válido.');
       }
       recipient = emailValidation.cleaned.join(', ');
-      result = await sendEmailAlert({
+      result = await this.emailSender({
         recipients: emailValidation.cleaned,
         subject,
         text: body,
       });
     } else {
       recipient = this.state.alertConfig.telegramChatLabel || '@change_ops_alerts';
-      result = await sendTelegramAlert({ message: body });
+      result = await this.telegramSender({ message: body });
     }
 
     const dispatch: AlertDispatchRecord = {
       id: makeId('disp'),
-      containerName: 'change-edge-gateway',
+      containerName: this.config.demoMode ? 'change-edge-gateway' : STAGING_ENDPOINT_INCIDENT_ID,
       channel,
       recipient,
       subject,
@@ -1462,9 +1796,10 @@ export class HealthMonitorStore {
         incident,
         container,
         safeLines,
-        this.state.alertConfig.emailSubjectPrefix
+        this.state.alertConfig.emailSubjectPrefix,
+        this.config.probeUrl
       );
-      const emailResult = await sendEmailAlert({
+      const emailResult = await this.emailSender({
         recipients: this.state.alertConfig.emailRecipients,
         subject: formatted.subject,
         text: formatted.text,
@@ -1488,8 +1823,13 @@ export class HealthMonitorStore {
     }
 
     if (this.state.alertConfig.telegramEnabled) {
-      const telegramText = formatTelegramAlert(incident, container, safeLines);
-      const tgResult = await sendTelegramAlert({ message: telegramText });
+      const telegramText = formatTelegramAlert(
+        incident,
+        container,
+        safeLines,
+        this.config.probeUrl
+      );
+      const tgResult = await this.telegramSender({ message: telegramText });
 
       this.state.alertDispatches.unshift({
         id: makeId('disp'),
@@ -1523,7 +1863,7 @@ function parseAllowedHosts(probeUrl: string, rawList?: string): string[] {
     const parsed = new URL(probeUrl);
     return [parsed.hostname.toLowerCase()];
   } catch {
-    return ['chang-e.app'];
+    return ['staging.chang-e.app'];
   }
 }
 
@@ -1534,8 +1874,12 @@ export function createHealthStoreFromEnv(): HealthMonitorStore {
   const probeUrl =
     process.env.PROBE_URL?.trim() ||
     process.env.TARGET_APP_URL?.trim() ||
-    'https://chang-e.app/';
+    'https://staging.chang-e.app/api/health';
   const probeAllowedHosts = parseAllowedHosts(probeUrl, process.env.PROBE_ALLOWED_HOSTS);
+  const dockerHost = process.env.DOCKER_HOST?.trim() || undefined;
+  const dockerSocketPath = process.env.DOCKER_SOCKET_PATH?.trim() || '';
+  const dockerComposeProject = process.env.DOCKER_COMPOSE_PROJECT?.trim() || undefined;
+  const syncIntervalMs = parseMonitorSyncIntervalMs(process.env.MONITOR_SYNC_INTERVAL_MS);
 
   return new HealthMonitorStore({
     demoMode,
@@ -1544,7 +1888,10 @@ export function createHealthStoreFromEnv(): HealthMonitorStore {
     dataDir: process.env.DATA_DIR?.trim() || './data',
     probeUrl,
     probeAllowedHosts,
-    dockerHost: process.env.DOCKER_HOST?.trim() || undefined,
-    dockerSocketPath: process.env.DOCKER_SOCKET_PATH?.trim() || '/var/run/docker.sock',
+    dockerEnabled: Boolean(dockerHost || dockerSocketPath),
+    dockerHost,
+    dockerSocketPath,
+    dockerComposeProject,
+    syncIntervalMs,
   });
 }

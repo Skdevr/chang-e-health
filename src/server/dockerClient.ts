@@ -9,12 +9,15 @@ import {
   type DockerConnectionTarget,
 } from '../lib/securityAndDocker';
 
+export const COMPOSE_PROJECT_LABEL = 'com.docker.compose.project';
+
 export interface DockerListContainer {
   Id: string;
   Names: string[];
   Image: string;
   State: string;
   Status: string;
+  Labels?: Record<string, string>;
   Ports?: Array<{ PrivatePort: number; PublicPort?: number; Type?: string }>;
   NetworkSettings?: { Networks?: Record<string, unknown> };
 }
@@ -24,6 +27,7 @@ export interface DockerInspectContainer {
   Name: string;
   Config?: {
     Image?: string;
+    Labels?: Record<string, string>;
     Healthcheck?: { Test?: string[] };
   };
   HostConfig?: {
@@ -56,6 +60,15 @@ export interface DockerEventPayload {
     ID?: string;
     Attributes?: Record<string, string>;
   };
+}
+
+export function matchesComposeProject(
+  labels: Record<string, string> | undefined,
+  composeProject?: string | null
+): boolean {
+  const expected = composeProject?.trim();
+  if (!expected) return true;
+  return labels?.[COMPOSE_PROJECT_LABEL] === expected;
 }
 
 export class DockerClient {
@@ -130,8 +143,17 @@ export class DockerClient {
     return JSON.parse(body.toString('utf-8')) as T;
   }
 
-  public async listContainers(): Promise<DockerListContainer[]> {
-    return this.requestJson<DockerListContainer[]>('/containers/json?all=1', 4000);
+  public async listContainers(composeProject?: string | null): Promise<DockerListContainer[]> {
+    const project = composeProject?.trim();
+    const query = project
+      ? `/containers/json?all=1&filters=${encodeURIComponent(
+          JSON.stringify({ label: [`${COMPOSE_PROJECT_LABEL}=${project}`] })
+        )}`
+      : '/containers/json?all=1';
+    const raw = await this.requestJson<DockerListContainer[]>(query, 4000);
+    if (!project) return raw;
+    // Defensive client-side filter in addition to Docker API label filter
+    return raw.filter((item) => matchesComposeProject(item.Labels, project));
   }
 
   public async inspectContainer(containerId: string): Promise<DockerInspectContainer> {
@@ -185,23 +207,29 @@ export class DockerClient {
   }
 
   /**
-   * Subscribe to real Docker events (die, oom, health_status) with automatic
-   * exponential backoff reconnection. Returns a stop() handle.
+   * Subscribe to real Docker events (die, oom, health_status) filtered by optional
+   * com.docker.compose.project label, with automatic exponential backoff reconnection.
    */
   public subscribeEvents(
     onEvent: (event: DockerEventPayload) => void | Promise<void>,
-    onConnectionChange?: (connected: boolean, errMsg?: string) => void
+    onConnectionChange?: (connected: boolean, errMsg?: string) => void,
+    composeProject?: string | null
   ): { stop: () => void } {
     let stopped = false;
     let attempt = 0;
     let activeReq: http.ClientRequest | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const filters = JSON.stringify({
+    const project = composeProject?.trim();
+    const filterPayload: Record<string, string[]> = {
       type: ['container'],
       event: ['die', 'oom', 'health_status'],
-    });
-    const eventsPath = `/events?filters=${encodeURIComponent(filters)}`;
+    };
+    if (project) {
+      filterPayload.label = [`${COMPOSE_PROJECT_LABEL}=${project}`];
+    }
+
+    const eventsPath = `/events?filters=${encodeURIComponent(JSON.stringify(filterPayload))}`;
 
     const scheduleReconnect = (errMsg?: string) => {
       if (stopped) return;
@@ -240,6 +268,9 @@ export class DockerClient {
             if (!trimmed) continue;
             try {
               const parsed = JSON.parse(trimmed) as DockerEventPayload;
+              if (project && !matchesComposeProject(parsed.Actor?.Attributes, project)) {
+                continue;
+              }
               void Promise.resolve(onEvent(parsed)).catch(() => {
                 // Keep event stream alive even if handler fails
               });

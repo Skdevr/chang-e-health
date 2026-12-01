@@ -1,0 +1,20 @@
+# Git & IDE
+.git
+.gitignore
+.DS_Store
+.aistudio
+.playwright-cli
+
+# Local dependencies & build outputs
+node_modules
+dist
+build
+coverage
+*.log
+
+# Real environment files, secrets, and persisted runtime state
+.env
+.env.*
+!.env.example
+data
+.change-health-state.json

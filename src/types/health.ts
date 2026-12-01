@@ -4,6 +4,26 @@ export type LogLevel = 'INFO' | 'WARN' | 'ERROR';
 
 export type FailureScenario = 'oom' | 'crash' | 'timeout' | 'db_pool';
 
+export type ProbeAppStatus = 'healthy' | 'degraded' | 'unavailable';
+
+export type ProbeDatabaseStatus = 'connected' | 'disconnected' | 'unknown';
+
+export type ProbeDiagnosisCode =
+  | 'healthy'
+  | 'database_disconnected'
+  | 'http_auth_error'
+  | 'http_not_found'
+  | 'http_server_error'
+  | 'http_unexpected_status'
+  | 'invalid_html_response'
+  | 'invalid_json'
+  | 'unexpected_payload'
+  | 'timeout'
+  | 'dns_error'
+  | 'tls_error'
+  | 'network_error'
+  | 'ssrf_blocked';
+
 export interface ContainerLogEntry {
   id: string;
   containerId: string;
@@ -21,6 +41,7 @@ export interface ContainerService {
   image: string;
   ports: string;
   network: string;
+  composeProject?: string;
   healthCommand: string;
   healthEndpoint?: string;
   status: ContainerStatus;
@@ -43,6 +64,11 @@ export interface LiveEndpointProbe {
   targetUrl: string;
   reachable: boolean;
   httpStatus: number | null;
+  appStatus?: ProbeAppStatus;
+  databaseStatus?: ProbeDatabaseStatus;
+  diagnosisCode?: ProbeDiagnosisCode;
+  diagnosisLabel?: string;
+  appTimestamp?: string | null;
   latencyMs: number;
   tlsValid: boolean;
   tlsExpiresAt?: string | null;
@@ -56,6 +82,7 @@ export interface LiveEndpointProbe {
     latencyMs: number;
     reachable: boolean;
     httpStatus: number | null;
+    appStatus?: ProbeAppStatus;
   }>;
 }
 
@@ -114,10 +141,13 @@ export interface ServerEnvironmentCapabilities {
   demoMode: boolean;
   actionsEnabled: boolean;
   authRequired: boolean;
+  dockerEnabled?: boolean;
   dockerSocketConnected: boolean;
   dockerUnavailable?: boolean;
   dockerError?: string;
-  dockerMode: 'docker_live' | 'demo' | 'unavailable';
+  dockerComposeProject?: string | null;
+  dockerMode: 'docker_live' | 'demo' | 'disabled' | 'unavailable';
+  syncIntervalMs?: number;
   smtpConfigured: boolean;
   telegramConfigured: boolean;
   targetAppUrl: string;

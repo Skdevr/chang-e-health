@@ -26,6 +26,8 @@ interface ContainersViewProps {
   demoMode: boolean;
   actionsEnabled: boolean;
   dockerUnavailable: boolean;
+  dockerMode?: 'docker_live' | 'demo' | 'disabled' | 'unavailable';
+  dockerComposeProject?: string | null;
   onSelectContainer: (id: string) => void;
   onSimulateFailure: (id: string, scenario: FailureScenario) => void;
   onRestartContainer: (id: string) => void;
@@ -57,6 +59,8 @@ export function ContainersView({
   demoMode,
   actionsEnabled,
   dockerUnavailable,
+  dockerMode,
+  dockerComposeProject,
   onSelectContainer,
   onSimulateFailure,
   onRestartContainer,
@@ -150,7 +154,9 @@ export function ContainersView({
             Containers da Stack Docker
           </h1>
           <p className="mt-1 text-sm text-[#AAB2C0]">
-            Inspecione métricas de cada container, simule cenários de interrupção e valide alertas automáticos.
+            {dockerComposeProject && dockerMode === 'docker_live'
+              ? `Inspecione containers do projeto ${dockerComposeProject} (com.docker.compose.project=${dockerComposeProject}).`
+              : 'Inspecione métricas de cada container, acompanhe logs e valide alertas automáticos.'}
           </p>
         </div>
 
@@ -168,6 +174,21 @@ export function ContainersView({
           </button>
         )}
       </div>
+
+      {dockerMode === 'disabled' && (
+        <div
+          data-testid="containers-docker-disabled"
+          className="rounded-xl border border-[#20232B] bg-[#0D0F14] px-6 py-4 text-sm text-[#AAB2C0] space-y-1"
+        >
+          <p className="font-medium text-[#F5F5F7]">Integração Docker desativada</p>
+          <p className="text-xs text-[#747E91]">
+            Esta instância está executando no modo inicial de container único (sem acesso ao socket Docker).
+            Para habilitar o inventário do projeto{' '}
+            <span className="font-mono text-[#AAB2C0]">{dockerComposeProject || 'chang-staging'}</span>,
+            defina <span className="font-mono text-[#AAB2C0]">DOCKER_HOST</span> apontando para um proxy somente leitura.
+          </p>
+        </div>
+      )}
 
       {dockerUnavailable && (
         <div

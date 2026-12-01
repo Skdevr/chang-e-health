@@ -1,21 +1,21 @@
-# Stage 1: Build frontend (Vite) and backend (esbuild -> dist/server.js)
-FROM node:22-alpine AS builder
+# Stage 1: Reproducible build using Bun + versioned bun.lock
+FROM oven/bun:1-alpine AS builder
 WORKDIR /app
 
-COPY package.json package-lock.json* ./
-RUN npm ci
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile
 
 COPY . .
-RUN npm run build
+RUN bun run build
 
-# Stage 2: Install production-only dependencies (no tsx, typescript, esbuild, etc.)
-FROM node:22-alpine AS prod-deps
+# Stage 2: Production-only dependencies (aligned with bun.lock, no devDependencies)
+FROM oven/bun:1-alpine AS prod-deps
 WORKDIR /app
 
-COPY package.json package-lock.json* ./
-RUN npm ci --omit=dev && npm cache clean --force
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile --production
 
-# Stage 3: Minimal non-root runtime image
+# Stage 3: Minimal non-root Node.js 22 runtime image
 FROM node:22-alpine AS runner
 WORKDIR /app
 
@@ -24,6 +24,7 @@ ENV NODE_ENV=production \
     PORT=3000 \
     DEMO_MODE=false \
     ALLOW_ACTIONS=false \
+    DOCKER_HOST= \
     DATA_DIR=/data
 
 RUN addgroup -S -g 1001 change \

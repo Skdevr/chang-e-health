@@ -80,11 +80,39 @@ export function OverviewView({
 
   const activeIncidents = incidents.filter((inc) => inc.status === 'active');
   const displayCheckedAt = lastPollAt || snapshot.lastUpdatedAt || probe.checkedAt;
+  const dockerDisabled = capabilities.dockerMode === 'disabled';
+  const probeAppStatus = probe.appStatus ?? (probe.reachable ? 'healthy' : 'unavailable');
+  const probeHost = (() => {
+    try {
+      return new URL(probe.targetUrl).hostname;
+    } catch {
+      return 'chang-e.app';
+    }
+  })();
+
+  const appStatusMeta =
+    probeAppStatus === 'healthy'
+      ? { label: 'Saudável', color: 'text-[#34D399]' }
+      : probeAppStatus === 'degraded'
+      ? { label: 'Degradado', color: 'text-[#FBBF24]' }
+      : { label: 'Indisponível', color: 'text-[#F87171]' };
+
+  const dbStatusMeta =
+    probe.databaseStatus === 'connected'
+      ? { label: 'Conectado', color: 'text-[#34D399]' }
+      : probe.databaseStatus === 'disconnected'
+      ? { label: 'Desconectado', color: 'text-[#FBBF24]' }
+      : { label: 'Indeterminado', color: 'text-[#AAB2C0]' };
+
   const dockerModeLabel =
     capabilities.dockerMode === 'docker_live'
-      ? 'Docker Conectado'
+      ? capabilities.dockerComposeProject
+        ? `Docker Conectado (${capabilities.dockerComposeProject})`
+        : 'Docker Conectado'
       : capabilities.dockerMode === 'demo'
       ? 'Stack Docker Simulada (DEMO)'
+      : capabilities.dockerMode === 'disabled'
+      ? 'Integração Docker desativada'
       : 'Docker Indisponível';
 
   return (
@@ -147,9 +175,27 @@ export function OverviewView({
 
             <div className="flex flex-wrap items-center gap-x-6 gap-y-2 pt-1 text-xs text-[#AAB2C0]">
               <div>
-                <span className="text-[#747E91]">Resposta HTTP: </span>
+                <span className="text-[#747E91]">Saúde da aplicação: </span>
+                <span
+                  data-testid="staging-app-status"
+                  className={`font-medium ${appStatusMeta.color}`}
+                >
+                  {appStatusMeta.label}
+                </span>
+              </div>
+              <div>
+                <span className="text-[#747E91]">PostgreSQL: </span>
+                <span
+                  data-testid="staging-db-status"
+                  className={`font-medium ${dbStatusMeta.color}`}
+                >
+                  {dbStatusMeta.label}
+                </span>
+              </div>
+              <div>
+                <span className="text-[#747E91]">HTTP: </span>
                 <span className="font-mono font-medium text-[#F5F5F7] tabular-nums">
-                  {probe.reachable ? `${probe.httpStatus ?? 200} OK` : 'Sem resposta'}
+                  {probe.httpStatus !== null ? `${probe.httpStatus}` : 'Sem resposta'}
                 </span>
               </div>
               <div>
@@ -168,19 +214,13 @@ export function OverviewView({
                     : 'Verificar'}
                 </span>
               </div>
-              <div>
-                <span className="text-[#747E91]">Alertas ativos: </span>
-                <span className="font-medium text-[#F5F5F7]">
-                  E-mail e Telegram
-                </span>
-              </div>
               <a
                 href={probe.targetUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 font-medium text-[#5CA8FF] transition-colors hover:text-[#A5A4FF]"
               >
-                <span>Abrir chang-e.app</span>
+                <span>Abrir {probeHost}</span>
                 <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
               </a>
             </div>
@@ -188,8 +228,14 @@ export function OverviewView({
 
           <div className="flex items-center gap-6 self-start lg:self-center">
             <OrbitalHealthRing
-              healthyCount={summary.healthyCount}
-              totalCount={summary.totalCount}
+              healthyCount={
+                dockerDisabled
+                  ? probeAppStatus === 'healthy'
+                    ? 1
+                    : 0
+                  : summary.healthyCount
+              }
+              totalCount={dockerDisabled ? 1 : summary.totalCount}
               percentage={capabilities.dockerUnavailable ? 0 : summary.healthPercentage}
               overallStatus={capabilities.dockerUnavailable ? 'outage' : summary.overallStatus}
             />
@@ -197,7 +243,30 @@ export function OverviewView({
         </div>
       </section>
 
-      {/* Docker Unavailable Banner when DEMO_MODE=false and Docker is unreachable */}
+      {/* Informational banner when running in single-container mode (Docker integration disabled) */}
+      {dockerDisabled && (
+        <section
+          data-testid="docker-disabled-banner"
+          className="rounded-xl border border-[#20232B] bg-[#0D0F14] px-6 py-4 space-y-1"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-sm font-medium text-[#F5F5F7]">
+            <span>Integração Docker desativada (modo de container único)</span>
+            {capabilities.dockerComposeProject && (
+              <span className="font-mono text-xs text-[#A5A4FF]">
+                Escopo preparado: {capabilities.dockerComposeProject}
+              </span>
+            )}
+          </div>
+          <p className="text-xs leading-relaxed text-[#AAB2C0]">
+            A sonda HTTPS, o histórico de latência e os alertas automáticos em{' '}
+            <span className="font-mono text-[#F5F5F7]">{probe.targetUrl}</span> estão ativos.
+            Para observar containers do projeto, configure{' '}
+            <span className="font-mono text-[#F5F5F7]">DOCKER_HOST</span> apontando para um proxy somente leitura.
+          </p>
+        </section>
+      )}
+
+      {/* Docker Unavailable Banner when Docker was enabled (DEMO_MODE=false) and is unreachable */}
       {capabilities.dockerUnavailable && (
         <section
           role="alert"
@@ -210,7 +279,7 @@ export function OverviewView({
           </div>
           <p className="text-xs leading-relaxed text-[#AAB2C0]">
             {capabilities.dockerError ||
-              'Não foi possível acessar o daemon Docker (DOCKER_HOST ou /var/run/docker.sock). Nenhum dado simulado será exibido fora do modo DEMO.'}
+              'Não foi possível acessar o daemon Docker (DOCKER_HOST). Nenhum dado simulado será exibido fora do modo DEMO.'}
           </p>
         </section>
       )}
@@ -286,7 +355,7 @@ export function OverviewView({
         <div className="p-5">
           <div className="flex items-start justify-between gap-3">
             <div>
-              <p className="text-xs text-[#747E91]">Latência chang-e.app</p>
+              <p className="text-xs text-[#747E91]">Latência {probeHost}</p>
               <div className="mt-2 flex items-baseline gap-1.5">
                 <span
                   data-testid="kpi-probe-latency"
@@ -302,12 +371,21 @@ export function OverviewView({
                 values={probe.history.map((h) => h.latencyMs)}
                 width={96}
                 height={28}
-                accent={probe.reachable ? 'purple' : 'error'}
+                accent={probeAppStatus === 'healthy' ? 'purple' : 'error'}
               />
             </div>
           </div>
-          <p className="mt-1.5 text-xs text-[#AAB2C0]">
-            Probe HTTPS ao vivo · HTTP {probe.httpStatus ?? '—'}
+          <p
+            data-testid="probe-diagnosis-label"
+            className={`mt-1.5 text-xs ${
+              probeAppStatus === 'healthy'
+                ? 'text-[#AAB2C0]'
+                : probeAppStatus === 'degraded'
+                ? 'text-[#FBBF24]'
+                : 'text-[#F87171]'
+            }`}
+          >
+            {probe.diagnosisLabel || `Probe HTTPS ao vivo · HTTP ${probe.httpStatus ?? '—'}`}
           </p>
         </div>
 
@@ -379,7 +457,15 @@ export function OverviewView({
             </span>
           </div>
 
-          {capabilities.dockerUnavailable ? (
+          {dockerDisabled ? (
+            <div className="px-6 py-10 text-center space-y-2">
+              <p className="text-sm font-medium text-[#F5F5F7]">Integração Docker desativada</p>
+              <p className="text-xs text-[#747E91]">
+                Monitoramento em container único ativo para {probe.targetUrl}. Defina DOCKER_HOST para listar containers
+                {capabilities.dockerComposeProject ? ` do projeto ${capabilities.dockerComposeProject}` : ''}.
+              </p>
+            </div>
+          ) : capabilities.dockerUnavailable ? (
             <div className="px-6 py-10 text-center space-y-2">
               <p className="text-sm font-medium text-[#F87171]">Docker indisponível</p>
               <p className="text-xs text-[#747E91]">
@@ -388,7 +474,9 @@ export function OverviewView({
             </div>
           ) : containers.length === 0 ? (
             <div className="px-6 py-10 text-center text-sm text-[#747E91]">
-              Nenhum container encontrado no host Docker conectado.
+              {capabilities.dockerComposeProject
+                ? `Nenhum container encontrado no projeto "${capabilities.dockerComposeProject}".`
+                : 'Nenhum container encontrado no host Docker conectado.'}
             </div>
           ) : (
             <div className="overflow-x-auto">

@@ -210,7 +210,8 @@ export function shouldDispatchAlert(
 export function formatTelegramAlert(
   incident: IncidentRecord,
   container: ContainerService,
-  logLines: string[]
+  logLines: string[],
+  targetUrl: string = 'https://chang-e.app/'
 ): string {
   const statusLabel =
     incident.status === 'resolved'
@@ -226,8 +227,8 @@ export function formatTelegramAlert(
 
   return [
     `[Chang'e Health] ${statusLabel}`,
-    `Aplicação: https://chang-e.app/`,
-    `Container: ${container.name} (${container.image})`,
+    `Aplicação: ${targetUrl}`,
+    `Alvo/Container: ${container.name} (${container.image})`,
     `Status: ${container.status.toUpperCase()} | Exit Code: ${incident.exitCode}`,
     `Motivo: ${incident.category}`,
     `Diagnóstico: ${incident.rootCause}`,
@@ -242,7 +243,8 @@ export function formatEmailAlert(
   incident: IncidentRecord,
   container: ContainerService,
   logLines: string[],
-  subjectPrefix: string
+  subjectPrefix: string,
+  targetUrl: string = 'https://chang-e.app/'
 ): { subject: string; text: string } {
   const prefix = subjectPrefix.trim() || "[Chang'e Health]";
   const stateWord =
@@ -253,7 +255,7 @@ export function formatEmailAlert(
       : 'Saúde Degradada';
 
   const subject = `${prefix} ${stateWord}: ${container.name} (${incident.category})`;
-  const text = formatTelegramAlert(incident, container, logLines);
+  const text = formatTelegramAlert(incident, container, logLines, targetUrl);
   return { subject, text };
 }
 
@@ -269,9 +271,16 @@ export function computeStackSummary(
   ).length;
   const stoppedCount = containers.filter((c) => c.status === 'stopped').length;
 
+  const probeAppStatus =
+    probe.appStatus ?? (probe.reachable ? 'healthy' : 'unavailable');
+
   const healthPercentage =
     totalCount === 0
-      ? 100
+      ? probeAppStatus === 'healthy'
+        ? 100
+        : probeAppStatus === 'degraded'
+        ? 50
+        : 0
       : Number((((healthyCount + degradedCount * 0.5) / totalCount) * 100).toFixed(2));
 
   const responsiveContainers = containers.filter((c) => c.latencyMs > 0);
@@ -284,9 +293,9 @@ export function computeStackSummary(
         );
 
   let overallStatus: StackSummary['overallStatus'] = 'operational';
-  if (stoppedCount > 0 || !probe.reachable) {
+  if (stoppedCount > 0 || !probe.reachable || probeAppStatus === 'unavailable') {
     overallStatus = 'outage';
-  } else if (degradedCount > 0) {
+  } else if (degradedCount > 0 || probeAppStatus === 'degraded') {
     overallStatus = 'degraded';
   }
 

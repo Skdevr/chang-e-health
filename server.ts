@@ -88,7 +88,7 @@ export function createApiApp(options: AppServerOptions): express.Express {
   });
 
   app.get('/api/health/snapshot', async (_req, res) => {
-    if (!demoMode) {
+    if (!demoMode && store.isDockerEnabled()) {
       await store.refreshRealDockerContainers();
     }
     const snapshot = store.getSnapshot();
@@ -283,11 +283,6 @@ async function startServer() {
     allowActions,
   });
 
-  // Initial background probe without blocking startup
-  void store.runLiveProbe().catch(() => {
-    // Non-fatal if outbound HTTPS is temporarily unreachable
-  });
-
   const distDir = path.resolve(process.cwd(), 'dist');
 
   if (isProduction && fs.existsSync(distDir)) {
@@ -306,10 +301,13 @@ async function startServer() {
   }
 
   const server = app.listen(port, host, () => {
+    const cfg = store.getConfig();
     console.log(
       `Chang'e Health Monitor listening on http://${host}:${port} (mode=${
-        demoMode ? 'DEMO' : 'PRODUCTION_DOCKER'
-      }, actions=${allowActions ? 'enabled' : 'disabled'}, auth=${
+        demoMode ? 'DEMO' : store.isDockerEnabled() ? 'DOCKER_LIVE' : 'SINGLE_CONTAINER'
+      }, project=${cfg.dockerComposeProject || 'all'}, sync=${
+        cfg.syncIntervalMs ?? 30000
+      }ms, actions=${allowActions ? 'enabled' : 'disabled'}, auth=${
         adminToken ? 'required' : 'open-dev'
       })`
     );

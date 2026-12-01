@@ -176,11 +176,12 @@ export default function App() {
       const next = data as MonitorSnapshot;
       applySnapshot(next);
       pollerRef.current?.resetTimer();
+      const probeHealthy = (next.probe.appStatus ?? (next.probe.reachable ? 'healthy' : 'unavailable')) === 'healthy';
       showFeedback(
-        next.probe.reachable ? 'success' : 'error',
-        next.probe.reachable
-          ? `Verificação concluída: ${next.probe.targetUrl} respondeu HTTP ${next.probe.httpStatus} em ${next.probe.latencyMs}ms.`
-          : `Falha ao alcançar ${next.probe.targetUrl}: ${next.probe.errorMessage || 'Sem resposta'}.`
+        probeHealthy ? 'success' : 'error',
+        probeHealthy
+          ? `Verificação concluída: ${next.probe.targetUrl} respondeu HTTP ${next.probe.httpStatus} (${next.probe.diagnosisLabel || 'Saudável'}) em ${next.probe.latencyMs}ms.`
+          : `Diagnóstico em ${next.probe.targetUrl}: ${next.probe.diagnosisLabel || 'Falha'} — ${next.probe.errorMessage || 'Sem resposta'}.`
       );
     } catch (err) {
       if (hasSnapshotRef.current) {
@@ -478,6 +479,8 @@ export default function App() {
                 demoMode={demoMode}
                 actionsEnabled={actionsEnabled}
                 dockerUnavailable={dockerUnavailable}
+                dockerMode={snapshot.capabilities.dockerMode}
+                dockerComposeProject={snapshot.capabilities.dockerComposeProject}
                 onSelectContainer={setSelectedContainerId}
                 onSimulateFailure={(id, scenario) => void handleSimulateFailure(id, scenario)}
                 onRestartContainer={(id) => void handleRestartContainer(id)}
