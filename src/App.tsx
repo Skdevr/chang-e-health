@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { CheckCircle2, KeyRound, X, XCircle } from 'lucide-react';
 import { AlertsView } from './components/AlertsView';
 import { ContainersView } from './components/ContainersView';
@@ -18,6 +18,8 @@ interface FeedbackBanner {
   message: string;
 }
 
+const SNAPSHOT_TIMEOUT_MS = 10_000;
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
   const [snapshot, setSnapshot] = useState<MonitorSnapshot | null>(null);
@@ -31,14 +33,13 @@ export default function App() {
   const [logFilterContainerId, setLogFilterContainerId] = useState<string>('all');
   const [feedback, setFeedback] = useState<FeedbackBanner | null>(null);
 
-  // Admin token stays strictly in React memory (never localStorage/sessionStorage)
-  const [authToken, setAuthToken] = useState<string>('');
   const [authRequired, setAuthRequired] = useState(false);
-  const [authInput, setAuthInput] = useState('');
+  const [isAuthenticating, setIsAuthenticating] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  const authTokenRef = useRef(authToken);
-  authTokenRef.current = authToken;
+  const authTokenRef = useRef('');
+  const authenticatingRef = useRef(false);
+  const snapshotRequestRef = useRef(0);
   const hasSnapshotRef = useRef(false);
   hasSnapshotRef.current = snapshot !== null;
   const pollerRef = useRef<PollScheduler | null>(null);
@@ -70,55 +71,60 @@ export default function App() {
   }, []);
 
   const fetchSnapshot = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal?: AbortSignal, submittedToken?: string) => {
+      const isLogin = submittedToken !== undefined;
+      if (!isLogin && authenticatingRef.current) return;
+
+      const requestId = ++snapshotRequestRef.current;
+      const isCurrentRequest = () => requestId === snapshotRequestRef.current && !signal?.aborted;
+      const token = submittedToken ?? authTokenRef.current;
+      const timeout = AbortSignal.timeout(SNAPSHOT_TIMEOUT_MS);
+
       try {
         const response = await fetch('/api/health/snapshot', {
-          signal,
-          headers: buildHeaders(),
+          signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         });
+        if (!isCurrentRequest()) return;
 
         if (response.status === 401) {
+          authTokenRef.current = '';
           setAuthRequired(true);
-          setAuthError(
-            authTokenRef.current ? 'Token inválido ou expirado. Informe o ADMIN_TOKEN.' : null
-          );
-          setLoading(false);
+          setAuthError(token ? 'Token inválido. Confira o ADMIN_TOKEN e tente novamente.' : null);
           return;
         }
 
-        if (response.status === 503) {
-          const payload = (await response.json().catch(() => null)) as
-            | (MonitorSnapshot & { error?: string; code?: string })
-            | null;
-          if (payload && payload.capabilities?.dockerUnavailable) {
-            applySnapshot(payload);
-            setLoading(false);
-            return;
-          }
-          throw new Error(payload?.error || 'Docker indisponível.');
+        if (!response.ok && response.status !== 503) {
+          throw new Error(`O servidor retornou HTTP ${response.status}.`);
         }
 
-        if (!response.ok) {
-          throw new Error('Não foi possível carregar o estado do monitor.');
+        const data = (await response.json().catch(() => null)) as MonitorSnapshot | null;
+        if (!isCurrentRequest()) return;
+        if (timeout.aborted) throw timeout.reason;
+        if (!data?.capabilities || !data.probe || !Array.isArray(data.containers) ||
+            (response.status === 503 && !data.capabilities.dockerUnavailable)) {
+          throw new Error('O servidor respondeu em um formato inesperado.');
         }
 
-        const data = (await response.json()) as MonitorSnapshot;
+        if (isLogin) authTokenRef.current = token;
         applySnapshot(data);
       } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          return;
-        }
-        if (hasSnapshotRef.current) {
-          // Keep last displayed data and mark discreetly as stale; retry on next poll tick
+        if (!isCurrentRequest()) return;
+        const message = timeout.aborted
+          ? 'O servidor demorou para responder. Tente novamente.'
+          : err instanceof Error ? err.message : 'Erro de conexão com o servidor.';
+        if (isLogin) {
+          setAuthError(`Não foi possível autenticar. ${message}`);
+        } else if (hasSnapshotRef.current) {
           setIsStale(true);
         } else {
-          setLoadError(err instanceof Error ? err.message : 'Erro de conexão com o servidor.');
+          setLoadError(message);
         }
       } finally {
-        setLoading(false);
+        if (isCurrentRequest()) setLoading(false);
       }
     },
-    [applySnapshot, buildHeaders]
+    [applySnapshot]
   );
 
   useEffect(() => {
@@ -144,18 +150,26 @@ export default function App() {
     };
   }, [fetchSnapshot]);
 
-  async function handleUnlockWithToken(e: React.FormEvent) {
-    e.preventDefault();
-    const cleaned = authInput.trim();
-    if (!cleaned) {
+  async function handleUnlockWithToken(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (authenticatingRef.current) return;
+
+    const token = String(new FormData(event.currentTarget).get('adminToken') ?? '').trim();
+    if (!token) {
       setAuthError('Informe o token de autenticação.');
       return;
     }
-    setAuthToken(cleaned);
-    authTokenRef.current = cleaned;
+
+    authenticatingRef.current = true;
+    setIsAuthenticating(true);
     setAuthError(null);
-    await fetchSnapshot();
-    pollerRef.current?.resetTimer();
+    try {
+      await fetchSnapshot(undefined, token);
+      pollerRef.current?.resetTimer();
+    } finally {
+      authenticatingRef.current = false;
+      setIsAuthenticating(false);
+    }
   }
 
   async function handleRunProbe() {
@@ -401,26 +415,29 @@ export default function App() {
                 {authError}
               </p>
             )}
-            <form onSubmit={handleUnlockWithToken} className="space-y-4">
+            <form onSubmit={handleUnlockWithToken} aria-busy={isAuthenticating} className="space-y-4">
               <div>
                 <label htmlFor="admin-token-input" className="block text-xs font-medium text-[#AAB2C0]">
                   ADMIN_TOKEN
                 </label>
                 <input
                   id="admin-token-input"
+                  name="adminToken"
                   type="password"
                   autoComplete="off"
-                  value={authInput}
-                  onChange={(e) => setAuthInput(e.target.value)}
+                  spellCheck={false}
+                  autoCapitalize="none"
+                  disabled={isAuthenticating}
                   placeholder="Cole o token Bearer do servidor"
                   className="mt-1.5 w-full rounded-lg border border-[#20232B] bg-[#08090B] px-3 py-2 font-mono text-sm text-[#F5F5F7] placeholder:text-[#747E91] focus:border-[#8057FF] focus:outline-none"
                 />
               </div>
               <button
                 type="submit"
-                className="w-full rounded-lg bg-[#8057FF] px-4 py-2 text-sm font-medium text-[#F5F5F7] transition-colors hover:bg-[#936EFF]"
+                disabled={isAuthenticating}
+                className="min-h-11 w-full rounded-lg bg-[#8057FF] px-4 py-2 text-sm font-medium text-[#F5F5F7] transition-colors hover:bg-[#936EFF] disabled:opacity-70"
               >
-                Autenticar sessão
+                {isAuthenticating ? 'Autenticando…' : 'Autenticar sessão'}
               </button>
             </form>
           </section>
