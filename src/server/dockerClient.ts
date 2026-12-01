@@ -112,7 +112,9 @@ export class DockerClient {
     timeoutMs: number = 4000
   ): Promise<{ statusCode: number; body: Buffer }> {
     return new Promise((resolve, reject) => {
-      const req = http.request(this.buildRequestOptions(apiPath, method, timeoutMs), (res) => {
+      const options = this.buildRequestOptions(apiPath, method, timeoutMs);
+      options.signal = AbortSignal.timeout(timeoutMs);
+      const req = http.request(options, (res) => {
         const chunks: Buffer[] = [];
         res.on('data', (chunk: Buffer | string) => {
           chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -123,13 +125,13 @@ export class DockerClient {
             body: Buffer.concat(chunks),
           });
         });
+        res.on('error', reject);
       });
 
-      req.on('timeout', () => {
-        req.destroy(new Error(`Timeout ao conectar ao Docker em ${this.getConnectionSummary()}.`));
-      });
-      req.on('error', (err) => {
-        reject(err);
+      req.on('error', (err: NodeJS.ErrnoException) => {
+        reject(err.code === 'ABORT_ERR'
+          ? new Error(`Timeout ao consultar o Docker em ${this.getConnectionSummary()}.`)
+          : err);
       });
       req.end();
     });

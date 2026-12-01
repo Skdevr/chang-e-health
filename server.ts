@@ -87,10 +87,7 @@ export function createApiApp(options: AppServerOptions): express.Express {
     requireAuth(req, res, next);
   });
 
-  app.get('/api/health/snapshot', async (_req, res) => {
-    if (!demoMode && store.isDockerEnabled()) {
-      await store.refreshRealDockerContainers();
-    }
+  app.get('/api/health/snapshot', (_req, res) => {
     const snapshot = store.getSnapshot();
     if (snapshot.capabilities.dockerUnavailable) {
       res.status(503).json({

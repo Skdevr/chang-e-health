@@ -517,6 +517,73 @@ test('single-container initial mode works without DOCKER_HOST, keeps /api/health
   assert.equal(simRes.status, 404);
 });
 
+test('snapshot and manual HTTPS probe answer while the Docker inventory is still pending', async () => {
+  const dataDir = createTempDataDir('change-staging-pending-docker-');
+  let inventoryRequests = 0;
+  let releaseInventory!: () => void;
+  const inventoryGate = new Promise<void>((resolve) => { releaseInventory = resolve; });
+  let inventoryRequested!: () => void;
+  const inventoryStarted = new Promise<void>((resolve) => { inventoryRequested = resolve; });
+  const docker = http.createServer(async (_req, res) => {
+    inventoryRequests += 1;
+    inventoryRequested();
+    await inventoryGate;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('[]');
+  });
+  await new Promise<void>((resolve) => docker.listen(0, '127.0.0.1', resolve));
+  const dockerAddress = docker.address();
+  assert.ok(dockerAddress && typeof dockerAddress === 'object');
+
+  const token = 'pending-docker-test-token';
+  const store = new HealthMonitorStore({
+    demoMode: false,
+    allowActions: false,
+    authConfigured: true,
+    dataDir,
+    probeUrl: 'https://staging.chang-e.app/api/health',
+    probeAllowedHosts: ['staging.chang-e.app'],
+    dockerHost: `tcp://127.0.0.1:${dockerAddress.port}`,
+    probeRunner: async () => makeHealthyProbeResult(),
+  });
+  const app = createApiApp({ store, adminToken: token, demoMode: false, allowActions: false });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const endpoint = `http://127.0.0.1:${address.port}/api/health`;
+    const headers = { Authorization: `Bearer ${token}` };
+    const refresh = store.refreshRealDockerContainers();
+    await inventoryStarted;
+
+    for (const [path, method] of [['snapshot', 'GET'], ['probe', 'POST']]) {
+      const response = await fetch(`${endpoint}/${path}`, {
+        method,
+        headers,
+        signal: AbortSignal.timeout(1000),
+      });
+      assert.equal(response.status, 503);
+      assert.equal((await response.json()).code, 'DOCKER_UNAVAILABLE');
+    }
+    assert.equal(store.getSnapshot().probe.appStatus, 'healthy');
+    assert.equal(inventoryRequests, 1);
+
+    releaseInventory();
+    assert.equal(await refresh, true);
+    const result = await fetch(`${endpoint}/snapshot`, { headers });
+    assert.equal(result.status, 200);
+    assert.equal((await result.json()).capabilities.dockerMode, 'docker_live');
+  } finally {
+    releaseInventory();
+    await store.shutdown();
+    server.close();
+    docker.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test('project-scoped Docker observation strictly isolates chang-staging from app in inventory, events, logs, and actions', async (t) => {
   const dataDir = createTempDataDir('change-staging-docker-scope-');
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));

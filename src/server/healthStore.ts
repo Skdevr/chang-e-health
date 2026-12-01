@@ -477,6 +477,7 @@ export class HealthMonitorStore {
   private eventStreamHandle: { stop: () => void } | null = null;
   private backgroundPoller: PollScheduler | null = null;
   private activeProbePromise: Promise<MonitorSnapshot> | null = null;
+  private dockerRefreshPromise: Promise<boolean> | null = null;
 
   constructor(config: HealthStoreConfig) {
     this.config = config;
@@ -592,6 +593,7 @@ export class HealthMonitorStore {
         // Ignore probe errors during shutdown
       }
     }
+    await this.dockerRefreshPromise;
     await this.persistence.flush();
   }
 
@@ -660,13 +662,21 @@ export class HealthMonitorStore {
     };
   }
 
-  public async refreshRealDockerContainers(): Promise<boolean> {
-    if (this.config.demoMode || !this.dockerEnabled || !this.dockerClient) {
-      return true;
-    }
+  public refreshRealDockerContainers(): Promise<boolean> {
+    const dockerClient = this.dockerClient;
+    if (!dockerClient) return Promise.resolve(true);
 
+    if (!this.dockerRefreshPromise) {
+      this.dockerRefreshPromise = this.collectDockerContainers(dockerClient).finally(() => {
+        this.dockerRefreshPromise = null;
+      });
+    }
+    return this.dockerRefreshPromise;
+  }
+
+  private async collectDockerContainers(dockerClient: DockerClient): Promise<boolean> {
     try {
-      const listed = await this.dockerClient.listContainers(this.composeProject);
+      const listed = await dockerClient.listContainers(this.composeProject);
       const nowIso = new Date().toISOString();
       const updatedContainers: ContainerService[] = [];
 
@@ -679,7 +689,7 @@ export class HealthMonitorStore {
         const cleanName = (item.Names?.[0] || shortId).replace(/^\//, '');
         let inspect: DockerInspectContainer | null = null;
         try {
-          inspect = await this.dockerClient.inspectContainer(item.Id);
+          inspect = await dockerClient.inspectContainer(item.Id);
         } catch {
           inspect = null;
         }
@@ -697,7 +707,7 @@ export class HealthMonitorStore {
         let stats = { cpuPercent: 0, memoryMb: 0, memoryLimitMb: 512 };
         if (status !== 'stopped') {
           try {
-            stats = await this.dockerClient.getContainerStats(item.Id);
+            stats = await dockerClient.getContainerStats(item.Id);
           } catch {
             stats = {
               cpuPercent: 0,
@@ -1211,9 +1221,7 @@ export class HealthMonitorStore {
     }
 
     if (!this.config.demoMode) {
-      if (this.dockerEnabled) {
-        await this.refreshRealDockerContainers();
-      }
+      void this.refreshRealDockerContainers();
       await this.evaluateProbeHealthTransition(probeResult, nowIso);
     } else {
       for (const container of this.state.containers) {
